@@ -62,6 +62,8 @@ var MODELS = []string{
 	"stepfun/step-3.5-flash",
 }
 
+const MAX_MESSAGE_LENGTH = 10000
+
 // ─── TIPOS ───────────────────────────────
 type Rank string
 
@@ -111,7 +113,18 @@ func loadStore() *Store {
 		db:  DB{Keys: make(map[string]*Key), AdminKey: ADMIN_KEY},
 	}
 	if raw, err := os.ReadFile("keys.json"); err == nil {
-		json.Unmarshal(raw, &s.db)
+		if err := json.Unmarshal(raw, &s.db); err != nil {
+			lg("ERROR", fmt.Sprintf("keys.json corrupto: %v", err))
+			// Renombrar archivo corrupto para inspección
+			backup := fmt.Sprintf("keys.json.corrupt.%d", time.Now().Unix())
+			if err := os.Rename("keys.json", backup); err != nil {
+				lg("ERROR", fmt.Sprintf("no se pudo renombrar archivo corrupto: %v", err))
+			} else {
+				lg("WARN", fmt.Sprintf("archivo corrupto renombrado a %s", backup))
+			}
+			// Continuar con base de datos vacía
+			s.db = DB{Keys: make(map[string]*Key), AdminKey: ADMIN_KEY}
+		}
 		// Sobrescribir admin key con la de entorno
 		s.db.AdminKey = ADMIN_KEY
 		// Restaurar sesiones persistidas
@@ -126,7 +139,9 @@ func loadStore() *Store {
 			K: "DARKMAX-DEMO", Rank: USER, Owner: "Demo",
 			By: "system", At: time.Now(), Active: true,
 		}
-		s.flush()
+		if err := s.flush(); err != nil {
+			log.Printf("ERROR: no se pudo crear archivo keys.json inicial: %v", err)
+		}
 	}
 	if s.db.Sessions == nil {
 		s.db.Sessions = make(map[string]*Session)
@@ -134,14 +149,26 @@ func loadStore() *Store {
 	return s
 }
 
-func (s *Store) flush() {
+func (s *Store) flush() error {
 	// Sincronizar sesiones en memoria al mapa para persistir
 	s.db.Sessions = make(map[string]*Session)
 	for id, ses := range s.ses {
 		s.db.Sessions[fmt.Sprintf("%d", id)] = ses
 	}
-	raw, _ := json.MarshalIndent(s.db, "", "  ")
-	os.WriteFile("keys.json", raw, 0600)
+	raw, err := json.MarshalIndent(s.db, "", "  ")
+	if err != nil {
+		return fmt.Errorf("json marshal: %w", err)
+	}
+
+	// Escritura atómica: escribir a archivo temporal luego renombrar
+	tmp := "keys.json.tmp"
+	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := os.Rename(tmp, "keys.json"); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) CheckKey(k string) (*Key, bool) {
@@ -460,12 +487,50 @@ type Wizard struct {
 	Exp  time.Time
 }
 
+type RateLimiter struct {
+	requests map[int64][]time.Time
+	mu       sync.RWMutex
+	limit    int
+	window   time.Duration
+}
+
+func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
+	return &RateLimiter{
+		requests: make(map[int64][]time.Time),
+		limit:    limit,
+		window:   window,
+	}
+}
+
+func (rl *RateLimiter) Allow(userID int64) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	now := time.Now()
+	// Clean old entries for this user
+	timestamps := rl.requests[userID]
+	valid := make([]time.Time, 0, len(timestamps))
+	for _, ts := range timestamps {
+		if now.Sub(ts) <= rl.window {
+			valid = append(valid, ts)
+		}
+	}
+	// Check limit
+	if len(valid) >= rl.limit {
+		return false
+	}
+	// Add new request
+	valid = append(valid, now)
+	rl.requests[userID] = valid
+	return true
+}
+
 type Bot struct {
 	api *tgbotapi.BotAPI
 	st  *Store
 	wiz map[int64]*Wizard
 	fly map[int64]bool
 	mu  sync.Mutex
+	rl  *RateLimiter
 }
 
 func newBot() (*Bot, error) {
@@ -473,7 +538,7 @@ func newBot() (*Bot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Bot{api: api, st: loadStore(), wiz: make(map[int64]*Wizard), fly: make(map[int64]bool)}, nil
+	return &Bot{api: api, st: loadStore(), wiz: make(map[int64]*Wizard), fly: make(map[int64]bool), rl: NewRateLimiter(30, time.Minute)}, nil
 }
 
 func lg(level, msg string) {
@@ -495,6 +560,19 @@ func (b *Bot) run() {
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	// Background cleanup ticker
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	go func() {
+		for {
+			select {
+			case <-ticker.C:
+				b.cleanupExpired()
+			case <-stop:
+				return
+			}
+		}
+	}()
 	go func() {
 		for u := range ch {
 			jobs <- u
@@ -512,7 +590,7 @@ func (b *Bot) sendLong(id int64, text string) {
 	for len(text) > 4000 {
 		cut := 4000
 		for i := cut; i > 3700 && i > 0; i-- {
-			if text[i] == '\n' {
+			if i < len(text) && text[i] == '\n' {
 				cut = i
 				break
 			}
@@ -525,6 +603,29 @@ func (b *Bot) sendLong(id int64, text string) {
 		b.send(id, text)
 	}
 }
+
+func (b *Bot) rateLimitCheck(userID int64, chatID int64) bool {
+	if !b.rl.Allow(userID) {
+		b.send(chatID, "⚠️ Demasiadas solicitudes. Por favor, espera un momento antes de enviar más mensajes.")
+		return false
+	}
+	return true
+}
+
+func (b *Bot) cleanupExpired() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	// Clean wizards
+	for id, w := range b.wiz {
+		if now.After(w.Exp) {
+			delete(b.wiz, id)
+		}
+	}
+	// Clean fly map (optional, but keep for safety)
+	// fly entries are removed when request completes, but stale entries could remain.
+}
+
 func (b *Bot) handle(upd tgbotapi.Update) {
 	if upd.CallbackQuery != nil {
 		b.cb(upd.CallbackQuery)
@@ -544,6 +645,10 @@ func (b *Bot) handle(upd tgbotapi.Update) {
 	user := upd.Message.From.UserName
 	if user == "" {
 		user = fmt.Sprintf("id%d", userID)
+	}
+	// Rate limiting
+	if !b.rateLimitCheck(userID, chatID) {
+		return
 	}
 	text := strings.TrimSpace(upd.Message.Text)
 	if text == "" {
@@ -621,7 +726,16 @@ func (b *Bot) handle(upd tgbotapi.Update) {
 		return
 	}
 
-	if w, ok := b.wiz[userID]; ok && time.Now().Before(w.Exp) {
+	// Verificar wizard con protección concurrente
+	b.mu.Lock()
+	w, wizOk := b.wiz[userID]
+	wizExpired := false
+	if wizOk {
+		wizExpired = time.Now().After(w.Exp)
+	}
+	b.mu.Unlock()
+
+	if wizOk && !wizExpired {
 		b.wizStep(userID, user, text, w)
 		return
 	}
@@ -693,6 +807,10 @@ func (b *Bot) auth(id int64, user, text string) {
 }
 
 func (b *Bot) ai(id int64, user, text string) {
+	if len(text) > MAX_MESSAGE_LENGTH {
+		b.send(id, fmt.Sprintf("⚠️ Mensaje demasiado largo (%d caracteres). El límite es %d caracteres.", len(text), MAX_MESSAGE_LENGTH))
+		return
+	}
 	b.mu.Lock()
 	if b.fly[id] {
 		b.mu.Unlock()
@@ -725,6 +843,10 @@ func (b *Bot) ai(id int64, user, text string) {
 
 // aiGroup: igual que ai() pero responde en el chat del grupo, no en el privado del usuario
 func (b *Bot) aiGroup(userID, chatID int64, user, text string) {
+	if len(text) > MAX_MESSAGE_LENGTH {
+		b.api.Send(tgbotapi.NewMessage(chatID, fmt.Sprintf("⚠️ @"+user+", mensaje demasiado largo (%d caracteres). El límite es %d caracteres.", len(text), MAX_MESSAGE_LENGTH)))
+		return
+	}
 	b.mu.Lock()
 	if b.fly[userID] {
 		b.mu.Unlock()
@@ -756,7 +878,7 @@ func (b *Bot) aiGroup(userID, chatID int64, user, text string) {
 	for len(resp) > 4000 {
 		cut := 4000
 		for i := cut; i > 3700 && i > 0; i-- {
-			if resp[i] == '\n' {
+			if i < len(resp) && resp[i] == '\n' {
 				cut = i
 				break
 			}
@@ -814,18 +936,28 @@ func (b *Bot) cb(cb *tgbotapi.CallbackQuery) {
 			b.send(id, b.txtSessions())
 		}
 	case "r_user", "r_vip", "r_admin":
-		if w, ok := b.wiz[id]; ok && w.Step == "rank" {
+		b.mu.Lock()
+		w, wizOk := b.wiz[id]
+		if wizOk && w.Step == "rank" {
 			w.Data["rank"] = strings.TrimPrefix(cb.Data, "r_")
 			w.Step = "owner"
+			b.mu.Unlock()
 			b.send(id, "👤 Escribe el nombre del dueño:")
+		} else {
+			b.mu.Unlock()
 		}
 	case "e_never", "e_7", "e_30", "e_90":
-		if w, ok := b.wiz[id]; ok && w.Step == "exp" {
+		b.mu.Lock()
+		w, wizOk := b.wiz[id]
+		if wizOk && w.Step == "exp" {
 			w.Data["days"] = strings.TrimPrefix(cb.Data, "e_")
 			if w.Data["days"] == "never" {
 				w.Data["days"] = "0"
 			}
+			b.mu.Unlock()
 			b.wizFinish(id, cb.From.UserName, w)
+		} else {
+			b.mu.Unlock()
 		}
 	}
 }
@@ -896,7 +1028,9 @@ func (b *Bot) adminCmd(id int64, user, text string) {
 }
 
 func (b *Bot) wizStart(id int64) {
+	b.mu.Lock()
 	b.wiz[id] = &Wizard{Step: "rank", Data: make(map[string]string), Exp: time.Now().Add(5 * time.Minute)}
+	b.mu.Unlock()
 	kb := tgbotapi.NewInlineKeyboardMarkup(tgbotapi.NewInlineKeyboardRow(
 		tgbotapi.NewInlineKeyboardButtonData("👤 User", "r_user"),
 		tgbotapi.NewInlineKeyboardButtonData("⭐ VIP", "r_vip"),
@@ -928,7 +1062,12 @@ func (b *Bot) wizStep(id int64, user, text string, w *Wizard) {
 }
 
 func (b *Bot) wizFinish(id int64, user string, w *Wizard) {
-	delete(b.wiz, id)
+	b.mu.Lock()
+	// Verificar que el wizard todavía existe antes de eliminar
+	if _, exists := b.wiz[id]; exists {
+		delete(b.wiz, id)
+	}
+	b.mu.Unlock()
 	rm := map[string]Rank{"user": USER, "vip": VIP, "admin": ADMIN}
 	rank := rm[w.Data["rank"]]
 	days := 0
