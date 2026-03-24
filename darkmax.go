@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"darkmax/store"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,6 +28,9 @@ import (
 var TELEGRAM_BOT_TOKEN string
 var OPENROUTER_KEYS []string
 var ADMIN_KEY string
+var LOG_LEVEL string
+var LOG_FILE string
+var logger *Logger
 
 func init() {
 	TELEGRAM_BOT_TOKEN = os.Getenv("TELEGRAM_BOT_TOKEN")
@@ -46,12 +52,46 @@ func init() {
 		ADMIN_KEY = "DARKMAX-ADMIN-" + generateRandom()
 		log.Printf("ADMIN_KEY no definida, generada: %s", ADMIN_KEY)
 	}
+
+	LOG_LEVEL = os.Getenv("LOG_LEVEL")
+	if LOG_LEVEL == "" {
+		LOG_LEVEL = "INFO"
+	}
+	LOG_FILE = os.Getenv("LOG_FILE")
+
+	// Initialize logger
+	level := parseLogLevel(LOG_LEVEL)
+	var out io.Writer = os.Stdout
+	if LOG_FILE != "" {
+		f, err := os.OpenFile(LOG_FILE, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			log.Printf("ERROR: no se pudo abrir archivo de log %s: %v", LOG_FILE, err)
+		} else {
+			out = f
+		}
+	}
+	logger = NewLogger(level, out)
 }
 
 func generateRandom() string {
 	b := make([]byte, 8)
 	rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func parseLogLevel(s string) LogLevel {
+	switch strings.ToUpper(s) {
+	case "DEBUG":
+		return LogLevelDebug
+	case "INFO":
+		return LogLevelInfo
+	case "WARN":
+		return LogLevelWarn
+	case "ERROR":
+		return LogLevelError
+	default:
+		return LogLevelInfo
+	}
 }
 
 // ══════════════════════════════════════════
@@ -64,266 +104,233 @@ var MODELS = []string{
 
 const MAX_MESSAGE_LENGTH = 10000
 
-// ─── TIPOS ───────────────────────────────
-type Rank string
+// escapeMarkdownV2 escapes special characters for Telegram MarkdownV2
+func escapeMarkdownV2(text string) string {
+	// Characters that need escaping: _ * [ ] ( ) ~ ` > # + - = | { } . !
+	replacer := strings.NewReplacer(
+		"_", "\\_", "*", "\\*", "[", "\\[", "]", "\\]",
+		"(", "\\(", ")", "\\)", "~", "\\~", "`", "\\`",
+		">", "\\>", "#", "\\#", "+", "\\+", "-", "\\-",
+		"=", "\\=", "|", "\\|", "{", "\\{", "}", "\\}",
+		".", "\\.", "!", "\\!",
+	)
+	return replacer.Replace(text)
+}
+
+// ─── LOGGER ──────────────────────────────
+type LogLevel int
 
 const (
-	USER  Rank = "user"
-	VIP   Rank = "vip"
-	ADMIN Rank = "admin"
+	LogLevelDebug LogLevel = iota
+	LogLevelInfo
+	LogLevelWarn
+	LogLevelError
 )
 
-type Key struct {
-	K      string     `json:"key"`
-	Rank   Rank       `json:"rank"`
-	Owner  string     `json:"owner"`
-	By     string     `json:"by"`
-	At     time.Time  `json:"at"`
-	Exp    *time.Time `json:"exp,omitempty"`
-	UsedBy int64      `json:"used_by,omitempty"`
-	Active bool       `json:"active"`
-	Uses   int        `json:"uses"`
+type Logger struct {
+	level LogLevel
+	mu    sync.Mutex
+	out   io.Writer
 }
 
-type Session struct {
-	ID    int64
-	User  string
-	Rank  Rank
-	Key   string
-	Start time.Time
-	Msgs  int
+func NewLogger(level LogLevel, out io.Writer) *Logger {
+	return &Logger{level: level, out: out}
 }
 
-type DB struct {
-	Keys     map[string]*Key     `json:"keys"`
-	AdminKey string              `json:"admin_key"`
-	Sessions map[string]*Session `json:"sessions,omitempty"` // persistir sesiones
+func (l *Logger) Debug(msg string, fields ...interface{}) {
+	l.log(LogLevelDebug, msg, fields...)
 }
+
+func (l *Logger) Info(msg string, fields ...interface{}) {
+	l.log(LogLevelInfo, msg, fields...)
+}
+
+func (l *Logger) Warn(msg string, fields ...interface{}) {
+	l.log(LogLevelWarn, msg, fields...)
+}
+
+func (l *Logger) Error(msg string, fields ...interface{}) {
+	l.log(LogLevelError, msg, fields...)
+}
+
+func (l *Logger) log(level LogLevel, msg string, fields ...interface{}) {
+	if level < l.level {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ts := time.Now().Format("2006-01-02 15:04:05")
+	levelStr := [...]string{"DEBUG", "INFO", "WARN", "ERROR"}[level]
+	fmt.Fprintf(l.out, "[%s] [%s] %s", ts, levelStr, msg)
+	if len(fields) > 0 {
+		// simple key-value pairs (alternating key, value)
+		for i := 0; i < len(fields); i += 2 {
+			if i+1 < len(fields) {
+				fmt.Fprintf(l.out, " %v=%v", fields[i], fields[i+1])
+			}
+		}
+	}
+	fmt.Fprintln(l.out)
+}
+
+// ─── METRICS ─────────────────────────────
+type Metrics struct {
+	mu                sync.RWMutex
+	requestsTotal     int64
+	requestsByRank    map[store.Rank]int64
+	requestsByUser    map[int64]int64
+	successCount      int64
+	failureCount      int64
+	responseTimeSum   time.Duration
+	responseTimeCount int64
+}
+
+func NewMetrics() *Metrics {
+	return &Metrics{
+		requestsByRank: make(map[store.Rank]int64),
+		requestsByUser: make(map[int64]int64),
+	}
+}
+
+func (m *Metrics) RecordRequest(rank store.Rank, userID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requestsTotal++
+	m.requestsByRank[rank]++
+	m.requestsByUser[userID]++
+}
+
+func (m *Metrics) RecordSuccess(duration time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.successCount++
+	m.responseTimeSum += duration
+	m.responseTimeCount++
+}
+
+func (m *Metrics) RecordFailure() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failureCount++
+}
+
+func (m *Metrics) Snapshot() map[string]interface{} {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	avgResponse := time.Duration(0)
+	if m.responseTimeCount > 0 {
+		avgResponse = m.responseTimeSum / time.Duration(m.responseTimeCount)
+	}
+	return map[string]interface{}{
+		"requests_total":   m.requestsTotal,
+		"requests_by_rank": copyMapRank(m.requestsByRank),
+		"requests_by_user": copyMapInt64(m.requestsByUser),
+		"success_count":    m.successCount,
+		"failure_count":    m.failureCount,
+		"avg_response_ms":  avgResponse.Milliseconds(),
+	}
+}
+
+func (m *Metrics) String() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	avg := time.Duration(0)
+	if m.responseTimeCount > 0 {
+		avg = m.responseTimeSum / time.Duration(m.responseTimeCount)
+	}
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("📊 Metrics\n\nTotal Requests: %d\nSuccess: %d\nFailure: %d\nAvg Response Time: %d ms\n\nBy Rank:\n", m.requestsTotal, m.successCount, m.failureCount, avg.Milliseconds()))
+	for rank, count := range m.requestsByRank {
+		sb.WriteString(fmt.Sprintf("  %s: %d\n", rank, count))
+	}
+	sb.WriteString("\nBy User (top 10):\n")
+	type userStat struct {
+		userID int64
+		count  int64
+	}
+	stats := make([]userStat, 0, len(m.requestsByUser))
+	for uid, cnt := range m.requestsByUser {
+		stats = append(stats, userStat{uid, cnt})
+	}
+	sort.Slice(stats, func(i, j int) bool { return stats[i].count > stats[j].count })
+	limit := len(stats)
+	if limit > 10 {
+		limit = 10
+	}
+	for i := 0; i < limit; i++ {
+		sb.WriteString(fmt.Sprintf("  %d: %d\n", stats[i].userID, stats[i].count))
+	}
+	return sb.String()
+}
+
+func copyMapRank(src map[store.Rank]int64) map[store.Rank]int64 {
+	dst := make(map[store.Rank]int64)
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func copyMapInt64(src map[int64]int64) map[int64]int64 {
+	dst := make(map[int64]int64)
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// ─── CACHE ───────────────────────────────
+type CacheEntry struct {
+	Response string
+	Expires  time.Time
+}
+
+type ResponseCache struct {
+	mu    sync.RWMutex
+	store map[string]CacheEntry
+}
+
+func NewResponseCache() *ResponseCache {
+	return &ResponseCache{store: make(map[string]CacheEntry)}
+}
+
+func (c *ResponseCache) Get(key string) (string, bool) {
+	c.mu.RLock()
+	entry, ok := c.store[key]
+	c.mu.RUnlock()
+	if !ok || time.Now().After(entry.Expires) {
+		return "", false
+	}
+	return entry.Response, true
+}
+
+func (c *ResponseCache) Set(key string, response string, ttl time.Duration) {
+	c.mu.Lock()
+	c.store[key] = CacheEntry{Response: response, Expires: time.Now().Add(ttl)}
+	c.mu.Unlock()
+}
+
+func (c *ResponseCache) Cleanup() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for k, v := range c.store {
+		if now.After(v.Expires) {
+			delete(c.store, k)
+		}
+	}
+}
+
+func (c *ResponseCache) Size() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.store)
+}
+
+// ─── TIPOS ───────────────────────────────
+// Types moved to store package
 
 // ─── STORE ───────────────────────────────
-type Store struct {
-	mu  sync.RWMutex
-	db  DB
-	ses map[int64]*Session
-}
-
-func loadStore() *Store {
-	s := &Store{
-		ses: make(map[int64]*Session),
-		db:  DB{Keys: make(map[string]*Key), AdminKey: ADMIN_KEY},
-	}
-	if raw, err := os.ReadFile("keys.json"); err == nil {
-		if err := json.Unmarshal(raw, &s.db); err != nil {
-			lg("ERROR", fmt.Sprintf("keys.json corrupto: %v", err))
-			// Renombrar archivo corrupto para inspección
-			backup := fmt.Sprintf("keys.json.corrupt.%d", time.Now().Unix())
-			if err := os.Rename("keys.json", backup); err != nil {
-				lg("ERROR", fmt.Sprintf("no se pudo renombrar archivo corrupto: %v", err))
-			} else {
-				lg("WARN", fmt.Sprintf("archivo corrupto renombrado a %s", backup))
-			}
-			// Continuar con base de datos vacía
-			s.db = DB{Keys: make(map[string]*Key), AdminKey: ADMIN_KEY}
-		}
-		// Sobrescribir admin key con la de entorno
-		s.db.AdminKey = ADMIN_KEY
-		// Restaurar sesiones persistidas
-		if s.db.Sessions != nil {
-			for _, ses := range s.db.Sessions {
-				s.ses[ses.ID] = ses
-			}
-			lg("INFO", fmt.Sprintf("Sesiones restauradas: %d", len(s.ses)))
-		}
-	} else {
-		s.db.Keys["DARKMAX-DEMO"] = &Key{
-			K: "DARKMAX-DEMO", Rank: USER, Owner: "Demo",
-			By: "system", At: time.Now(), Active: true,
-		}
-		if err := s.flush(); err != nil {
-			log.Printf("ERROR: no se pudo crear archivo keys.json inicial: %v", err)
-		}
-	}
-	if s.db.Sessions == nil {
-		s.db.Sessions = make(map[string]*Session)
-	}
-	return s
-}
-
-func (s *Store) flush() error {
-	// Sincronizar sesiones en memoria al mapa para persistir
-	s.db.Sessions = make(map[string]*Session)
-	for id, ses := range s.ses {
-		s.db.Sessions[fmt.Sprintf("%d", id)] = ses
-	}
-	raw, err := json.MarshalIndent(s.db, "", "  ")
-	if err != nil {
-		return fmt.Errorf("json marshal: %w", err)
-	}
-
-	// Escritura atómica: escribir a archivo temporal luego renombrar
-	tmp := "keys.json.tmp"
-	if err := os.WriteFile(tmp, raw, 0600); err != nil {
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := os.Rename(tmp, "keys.json"); err != nil {
-		return fmt.Errorf("rename temp file: %w", err)
-	}
-	return nil
-}
-
-func (s *Store) CheckKey(k string) (*Key, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	e, ok := s.db.Keys[k]
-	if !ok || !e.Active {
-		return nil, false
-	}
-	// Ignoramos la fecha de expiración para que nunca se desactiven
-	// if e.Exp != nil && time.Now().After(*e.Exp) { return nil, false }
-	return e, true
-}
-
-func (s *Store) IsAdmin(k string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return k == s.db.AdminKey
-}
-
-func (s *Store) Login(id int64, user, key string, rank Rank) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ses[id] = &Session{ID: id, User: user, Rank: rank, Key: key, Start: time.Now()}
-	if e, ok := s.db.Keys[key]; ok {
-		e.UsedBy = id
-		e.Uses++
-	}
-	s.flush()
-}
-
-func (s *Store) Logout(id int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.ses, id)
-	s.flush()
-}
-
-func (s *Store) Auth(id int64) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.ses[id]
-	return ok
-}
-
-func (s *Store) AdminSes(id int64) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	ses, ok := s.ses[id]
-	return ok && ses.Rank == ADMIN
-}
-
-func (s *Store) Ses(id int64) (*Session, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	ses, ok := s.ses[id]
-	return ses, ok
-}
-
-func (s *Store) Inc(id int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ses, ok := s.ses[id]; ok {
-		ses.Msgs++
-	}
-}
-
-func (s *Store) NewKey(owner, by string, rank Rank, days int) *Key {
-	b := make([]byte, 6)
-	rand.Read(b)
-	pfx := map[Rank]string{ADMIN: "ADMIN", VIP: "VIP", USER: "DM"}[rank]
-	e := &Key{
-		K:    pfx + "-" + strings.ToUpper(hex.EncodeToString(b)),
-		Rank: rank, Owner: owner, By: by,
-		At: time.Now(), Active: true,
-	}
-	if days > 0 {
-		t := time.Now().Add(time.Duration(days) * 24 * time.Hour)
-		e.Exp = &t
-	}
-	s.mu.Lock()
-	s.db.Keys[e.K] = e
-	s.flush()
-	s.mu.Unlock()
-	return e
-}
-
-func (s *Store) DelKey(k string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.db.Keys[k]; !ok {
-		return fmt.Errorf("no encontrada")
-	}
-	delete(s.db.Keys, k)
-	s.flush()
-	return nil
-}
-
-func (s *Store) GetKey(k string) (*Key, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	e, ok := s.db.Keys[k]
-	return e, ok
-}
-
-func (s *Store) AllKeys() []*Key {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	list := make([]*Key, 0)
-	for _, v := range s.db.Keys {
-		list = append(list, v)
-	}
-	return list
-}
-
-func (s *Store) SetRank(k string, r Rank) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.db.Keys[k]
-	if !ok {
-		return fmt.Errorf("no encontrada")
-	}
-	e.Rank = r
-	s.flush()
-	return nil
-}
-
-func (s *Store) Toggle(k string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.db.Keys[k]
-	if !ok {
-		return fmt.Errorf("no encontrada")
-	}
-	e.Active = !e.Active
-	s.flush()
-	return nil
-}
-
-func (s *Store) SetAdminKey(k string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.db.AdminKey = k
-	s.flush()
-}
-
-func (s *Store) AllSessions() []*Session {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	list := make([]*Session, 0)
-	for _, v := range s.ses {
-		list = append(list, v)
-	}
-	return list
-}
 
 // orError extrae el mensaje de error de OpenRouter si viene en el JSON
 func orError(body []byte) string {
@@ -339,7 +346,12 @@ func orError(body []byte) string {
 	return ""
 }
 
-func askAI(ctx context.Context, msg, rank string) (string, error) {
+func (b *Bot) askAI(ctx context.Context, msg, rank string) (string, error) {
+	// Cache check
+	key := rank + "|" + msg
+	if cached, ok := b.cache.Get(key); ok {
+		return cached, nil
+	}
 	// Prompt según rango
 	sys := "Eres DarkMax IA, experto en ciberseguridad, hacking, OSINT y programacion. Responde siempre en español. Da respuestas tecnicas con codigo cuando sea necesario."
 	switch rank {
@@ -449,6 +461,7 @@ func askAI(ctx context.Context, msg, rank string) (string, error) {
 					continue
 				}
 				lg("OK", fmt.Sprintf("key[%d] model=%s tokens=%d", ki, model, res.Usage.CompletionTokens))
+				b.cache.Set(key, content, time.Hour)
 				return content, nil
 
 			case 429:
@@ -525,12 +538,15 @@ func (rl *RateLimiter) Allow(userID int64) bool {
 }
 
 type Bot struct {
-	api *tgbotapi.BotAPI
-	st  *Store
-	wiz map[int64]*Wizard
-	fly map[int64]bool
-	mu  sync.Mutex
-	rl  *RateLimiter
+	api       *tgbotapi.BotAPI
+	st        *store.Store
+	wiz       map[int64]*Wizard
+	fly       map[int64]bool
+	mu        sync.Mutex
+	rl        *RateLimiter
+	metrics   *Metrics
+	cache     *ResponseCache
+	startTime time.Time
 }
 
 func newBot() (*Bot, error) {
@@ -538,11 +554,27 @@ func newBot() (*Bot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Bot{api: api, st: loadStore(), wiz: make(map[int64]*Wizard), fly: make(map[int64]bool), rl: NewRateLimiter(30, time.Minute)}, nil
+	return &Bot{api: api, st: store.New(ADMIN_KEY), wiz: make(map[int64]*Wizard), fly: make(map[int64]bool), rl: NewRateLimiter(30, time.Minute), metrics: NewMetrics(), cache: NewResponseCache(), startTime: time.Now()}, nil
 }
 
 func lg(level, msg string) {
-	fmt.Printf("[%s] [%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), level, msg)
+	if logger == nil {
+		// fallback in case logger not initialized (should not happen)
+		fmt.Printf("[%s] [%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), level, msg)
+		return
+	}
+	switch strings.ToUpper(level) {
+	case "DEBUG":
+		logger.Debug(msg)
+	case "INFO":
+		logger.Info(msg)
+	case "WARN":
+		logger.Warn(msg)
+	case "ERROR":
+		logger.Error(msg)
+	default:
+		logger.Info(msg)
+	}
 }
 
 func (b *Bot) run() {
@@ -573,6 +605,19 @@ func (b *Bot) run() {
 			}
 		}
 	}()
+	// Cache cleanup ticker
+	cacheTicker := time.NewTicker(30 * time.Minute)
+	defer cacheTicker.Stop()
+	go func() {
+		for {
+			select {
+			case <-cacheTicker.C:
+				b.cache.Cleanup()
+			case <-stop:
+				return
+			}
+		}
+	}()
 	go func() {
 		for u := range ch {
 			jobs <- u
@@ -586,14 +631,26 @@ func (b *Bot) send(id int64, text string) {
 	b.api.Send(tgbotapi.NewMessage(id, text))
 }
 
+func (b *Bot) sendMd(id int64, text string) {
+	escaped := escapeMarkdownV2(text)
+	msg := tgbotapi.NewMessage(id, escaped)
+	msg.ParseMode = "MarkdownV2"
+	b.api.Send(msg)
+}
+
 func (b *Bot) sendLong(id int64, text string) {
 	for len(text) > 4000 {
 		cut := 4000
 		for i := cut; i > 3700 && i > 0; i-- {
 			if i < len(text) && text[i] == '\n' {
-				cut = i
+				// Include newline in first part
+				cut = i + 1
 				break
 			}
+		}
+		// Ensure cut does not exceed len(text)
+		if cut > len(text) {
+			cut = len(text)
 		}
 		b.send(id, text[:cut])
 		text = text[cut:]
@@ -602,6 +659,44 @@ func (b *Bot) sendLong(id int64, text string) {
 	if text != "" {
 		b.send(id, text)
 	}
+}
+
+func (b *Bot) systemInfo() string {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	uptime := time.Since(b.startTime)
+	return fmt.Sprintf("🖥️ Sistema\n\nUptime: %v\nGoroutines: %d\nMemAlloc: %.2f MB\nMemTotalAlloc: %.2f MB\nMemSys: %.2f MB\nNumGC: %d",
+		uptime.Round(time.Second),
+		runtime.NumGoroutine(),
+		float64(m.Alloc)/1024/1024,
+		float64(m.TotalAlloc)/1024/1024,
+		float64(m.Sys)/1024/1024,
+		m.NumGC)
+}
+
+func (b *Bot) configInfo() string {
+	maskedToken := "***" + TELEGRAM_BOT_TOKEN[len(TELEGRAM_BOT_TOKEN)-4:]
+	maskedAdminKey := "***" + ADMIN_KEY[len(ADMIN_KEY)-4:]
+	return fmt.Sprintf("⚙️ Configuración\n\nBot Token: %s\nOpenRouter Keys: %d\nAdmin Key: %s\nLog Level: %s\nLog File: %s\nRate Limit: %d req/%v\nCache Size: %d\nMax Msg Length: %d",
+		maskedToken,
+		len(OPENROUTER_KEYS),
+		maskedAdminKey,
+		LOG_LEVEL,
+		LOG_FILE,
+		b.rl.limit,
+		b.rl.window,
+		b.cache.Size(),
+		MAX_MESSAGE_LENGTH)
+}
+
+func (b *Bot) storeStats() string {
+	stats := b.st.Stats()
+	return fmt.Sprintf("📊 Store Stats\n\nTotal Keys: %d\nActive Keys: %d\nActive Sessions: %d\nPersisted Sessions: %d\nAdmin Key Configured: %v",
+		stats["total_keys"],
+		stats["active_keys"],
+		stats["total_sessions"],
+		stats["persisted_sessions"],
+		stats["admin_key_set"])
 }
 
 func (b *Bot) rateLimitCheck(userID int64, chatID int64) bool {
@@ -789,7 +884,7 @@ func (b *Bot) cmd(id int64, user, cmd string) {
 
 func (b *Bot) auth(id int64, user, text string) {
 	if b.st.IsAdmin(text) {
-		b.st.Login(id, user, text, ADMIN)
+		b.st.Login(id, user, text, store.ADMIN)
 		lg("AUTH", fmt.Sprintf("@%s ADMIN", user))
 		b.send(id, "👑 Acceso ADMIN concedido!\nBienvenido @"+user)
 		b.menuAdmin(id)
@@ -807,50 +902,27 @@ func (b *Bot) auth(id int64, user, text string) {
 }
 
 func (b *Bot) ai(id int64, user, text string) {
-	if len(text) > MAX_MESSAGE_LENGTH {
-		b.send(id, fmt.Sprintf("⚠️ Mensaje demasiado largo (%d caracteres). El límite es %d caracteres.", len(text), MAX_MESSAGE_LENGTH))
-		return
-	}
-	b.mu.Lock()
-	if b.fly[id] {
-		b.mu.Unlock()
-		b.send(id, "⏳ Espera la respuesta anterior...")
-		return
-	}
-	b.fly[id] = true
-	b.mu.Unlock()
-	defer func() { b.mu.Lock(); b.fly[id] = false; b.mu.Unlock() }()
-
-	b.st.Inc(id)
-	b.api.Send(tgbotapi.NewChatAction(id, tgbotapi.ChatTyping))
-
-	rank := "user"
-	if ses, ok := b.st.Ses(id); ok {
-		rank = string(ses.Rank)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
-	defer cancel()
-
-	resp, err := askAI(ctx, text, rank)
-	if err != nil {
-		lg("ERROR", fmt.Sprintf("AI @%s: %v", user, err))
-		b.send(id, "⚠️ Error con la IA. Intenta de nuevo en unos segundos.")
-		return
-	}
-	b.sendLong(id, resp)
+	b.processAIRequest(id, id, user, text, false)
 }
 
-// aiGroup: igual que ai() pero responde en el chat del grupo, no en el privado del usuario
-func (b *Bot) aiGroup(userID, chatID int64, user, text string) {
+func (b *Bot) processAIRequest(userID, chatID int64, user, text string, isGroup bool) {
+	// validation
 	if len(text) > MAX_MESSAGE_LENGTH {
-		b.api.Send(tgbotapi.NewMessage(chatID, fmt.Sprintf("⚠️ @"+user+", mensaje demasiado largo (%d caracteres). El límite es %d caracteres.", len(text), MAX_MESSAGE_LENGTH)))
+		msg := fmt.Sprintf("⚠️ Mensaje demasiado largo (%d caracteres). El límite es %d caracteres.", len(text), MAX_MESSAGE_LENGTH)
+		if isGroup {
+			msg = fmt.Sprintf("⚠️ @%s, mensaje demasiado largo (%d caracteres). El límite es %d caracteres.", user, len(text), MAX_MESSAGE_LENGTH)
+		}
+		b.api.Send(tgbotapi.NewMessage(chatID, msg))
 		return
 	}
 	b.mu.Lock()
 	if b.fly[userID] {
 		b.mu.Unlock()
-		b.api.Send(tgbotapi.NewMessage(chatID, "⏳ @"+user+", espera la respuesta anterior..."))
+		waitMsg := "⏳ Espera la respuesta anterior..."
+		if isGroup {
+			waitMsg = fmt.Sprintf("⏳ @%s, espera la respuesta anterior...", user)
+		}
+		b.api.Send(tgbotapi.NewMessage(chatID, waitMsg))
 		return
 	}
 	b.fly[userID] = true
@@ -860,36 +932,36 @@ func (b *Bot) aiGroup(userID, chatID int64, user, text string) {
 	b.st.Inc(userID)
 	b.api.Send(tgbotapi.NewChatAction(chatID, tgbotapi.ChatTyping))
 
-	rank := "user"
+	var rank store.Rank = store.USER
 	if ses, ok := b.st.Ses(userID); ok {
-		rank = string(ses.Rank)
+		rank = ses.Rank
 	}
+	b.metrics.RecordRequest(rank, userID)
+	start := time.Now()
+	rankStr := string(rank)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
 
-	resp, err := askAI(ctx, text, rank)
+	resp, err := b.askAI(ctx, text, rankStr)
 	if err != nil {
-		lg("ERROR", fmt.Sprintf("AI grupo @%s: %v", user, err))
-		b.api.Send(tgbotapi.NewMessage(chatID, "⚠️ @"+user+", error con la IA. Intenta de nuevo."))
+		lg("ERROR", fmt.Sprintf("AI @%s: %v", user, err))
+		b.metrics.RecordFailure()
+		errMsg := "⚠️ Error con la IA. Intenta de nuevo en unos segundos."
+		if isGroup {
+			errMsg = fmt.Sprintf("⚠️ @%s, error con la IA. Intenta de nuevo.", user)
+		}
+		b.api.Send(tgbotapi.NewMessage(chatID, errMsg))
 		return
 	}
-	// Enviar respuesta al GRUPO
-	for len(resp) > 4000 {
-		cut := 4000
-		for i := cut; i > 3700 && i > 0; i-- {
-			if i < len(resp) && resp[i] == '\n' {
-				cut = i
-				break
-			}
-		}
-		b.api.Send(tgbotapi.NewMessage(chatID, resp[:cut]))
-		resp = resp[cut:]
-		time.Sleep(100 * time.Millisecond)
-	}
-	if resp != "" {
-		b.api.Send(tgbotapi.NewMessage(chatID, resp))
-	}
+	duration := time.Since(start)
+	b.metrics.RecordSuccess(duration)
+	b.sendLong(chatID, resp)
+}
+
+// aiGroup: igual que ai() pero responde en el chat del grupo, no en el privado del usuario
+func (b *Bot) aiGroup(userID, chatID int64, user, text string) {
+	b.processAIRequest(userID, chatID, user, text, true)
 }
 
 func (b *Bot) logout(id int64, user string) {
@@ -963,12 +1035,21 @@ func (b *Bot) cb(cb *tgbotapi.CallbackQuery) {
 }
 
 func (b *Bot) adminCmd(id int64, user, text string) {
+	p := strings.Fields(text)
+	if len(p) == 0 {
+		b.ai(id, user, text)
+		return
+	}
+	cmd := p[0]
+	if cmd == "/help" {
+		b.helpCmd(id)
+		return
+	}
 	if !b.st.AdminSes(id) {
 		b.ai(id, user, text)
 		return
 	}
-	p := strings.Fields(text)
-	switch p[0] {
+	switch cmd {
 	case "/deletekey":
 		if len(p) < 2 {
 			b.send(id, "Uso: /deletekey KEY")
@@ -990,7 +1071,7 @@ func (b *Bot) adminCmd(id int64, user, text string) {
 			b.send(id, "Uso: /setrank KEY user|vip|admin")
 			return
 		}
-		rm := map[string]Rank{"user": USER, "vip": VIP, "admin": ADMIN}
+		rm := map[string]store.Rank{"user": store.USER, "vip": store.VIP, "admin": store.ADMIN}
 		r, ok := rm[p[2]]
 		if !ok {
 			b.send(id, "Rango invalido. Usa: user, vip, admin")
@@ -1022,9 +1103,41 @@ func (b *Bot) adminCmd(id int64, user, text string) {
 		b.send(id, b.txtKeys())
 	case "/sessions":
 		b.send(id, b.txtSessions())
+	case "/metrics":
+		b.sendMd(id, b.metrics.String())
+	case "/system":
+		b.sendMd(id, b.systemInfo())
+	case "/config":
+		b.sendMd(id, b.configInfo())
+	case "/stats":
+		b.sendMd(id, b.storeStats())
 	default:
 		b.ai(id, user, text)
 	}
+}
+
+func (b *Bot) helpCmd(id int64) {
+	isAdmin := b.st.AdminSes(id)
+	var sb strings.Builder
+	sb.WriteString("🆘 Ayuda de DarkMax IA\n\n")
+	sb.WriteString("Comandos básicos:\n")
+	sb.WriteString("• Envía cualquier mensaje para consultar a la IA\n")
+	sb.WriteString("• Usa /help para ver esta ayuda\n")
+	if isAdmin {
+		sb.WriteString("\nComandos de administrador:\n")
+		sb.WriteString("• /deletekey KEY - Elimina una key\n")
+		sb.WriteString("• /keyinfo KEY - Muestra info de una key\n")
+		sb.WriteString("• /setrank KEY user|vip|admin - Cambia rango\n")
+		sb.WriteString("• /togglekey KEY - Activa/desactiva key\n")
+		sb.WriteString("• /changeadminkey NUEVA - Cambia clave admin\n")
+		sb.WriteString("• /listkeys - Lista todas las keys\n")
+		sb.WriteString("• /sessions - Sesiones activas\n")
+		sb.WriteString("• /metrics - Métricas del bot\n")
+		sb.WriteString("• /system - Información del sistema\n")
+		sb.WriteString("• /config - Configuración actual\n")
+		sb.WriteString("• /stats - Estadísticas del store\n")
+	}
+	b.sendMd(id, sb.String())
 }
 
 func (b *Bot) wizStart(id int64) {
@@ -1068,7 +1181,7 @@ func (b *Bot) wizFinish(id int64, user string, w *Wizard) {
 		delete(b.wiz, id)
 	}
 	b.mu.Unlock()
-	rm := map[string]Rank{"user": USER, "vip": VIP, "admin": ADMIN}
+	rm := map[string]store.Rank{"user": store.USER, "vip": store.VIP, "admin": store.ADMIN}
 	rank := rm[w.Data["rank"]]
 	days := 0
 	fmt.Sscanf(w.Data["days"], "%d", &days)
@@ -1223,11 +1336,11 @@ func (b *Bot) txtKeyInfo(k string) string {
 }
 
 // ─── HELPERS ─────────────────────────────
-func rIcon(r Rank) string {
+func rIcon(r store.Rank) string {
 	switch r {
-	case ADMIN:
+	case store.ADMIN:
 		return "👑"
-	case VIP:
+	case store.VIP:
 		return "⭐"
 	default:
 		return "👤"
