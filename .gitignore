@@ -1,0 +1,22 @@
+# Environment
+.env
+
+# Build artifacts
+/darkmax
+/darkmax_test
+/darkmax_test2
+
+# Runtime data
+keys.json
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+keys.json
